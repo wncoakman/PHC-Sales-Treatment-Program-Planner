@@ -7,6 +7,7 @@ import {
 import { assessAddress, BANDS } from "./logistics.js";
 import { reportData, renderReport, exportFiles } from "./report.js";
 import { makeZip } from "./zip.js";
+import { buildEntry, planGroups, roleOf } from "./so-plan.js";
 import { drawSiteMap } from "./sitemap.js";
 import { startGpsCapture } from "./gps.js";
 import { fineTuneMap } from "./mapview.js";
@@ -102,7 +103,7 @@ function defaultState() {
      * Soil Care programs (definitions in engine SITE_PROGRAMS): on/off by key, sample count and areas,
      * scope: key -> SOIL_SCOPES id, targets: key -> plant uids when the scope is "specific".
      */
-    programs: { soilCare: false, resilience: false, correction: false, soilAnalysis: false, soilSamples: 1, soilAreas: "", scope: {}, targets: {}, notes: "" },
+    programs: { inspection: false, ipc: false, soilCare: false, resilience: false, correction: false, soilAnalysis: false, soilSamples: 1, soilAreas: "", scope: {}, targets: {}, notes: "" },
     leadNumber: "",
     site: { address: "", jurisdiction: "VA", nearWater: false, sensitiveSite: false, publicProperty: false },
     /** Backstage job logistics for the work address (closest base, drive-time band). Not shown in the plan. */
@@ -112,6 +113,10 @@ function defaultState() {
     overrides: {},
     /** selKey -> applications per year chosen within the reference range (default: minimum). */
     counts: {},
+    /** SingleOps Sales Rep for the entry sheet. */
+    arborist: "",
+    /** SingleOps pricing per treatment group (D129): group key -> { price: total $, role: core|included|addon, discount: % }. */
+    groupPricing: {},
   };
 }
 
@@ -126,7 +131,7 @@ function loadState() {
 /** A saved landscape filled out with any fields added since it was saved (older ones get a plan id). */
 function withDefaults(s) {
   const d = defaultState();
-  return { ...d, ...s, planId: s.planId || d.planId, counts: s.counts || {}, programs: { ...d.programs, ...s.programs }, site: { ...d.site, ...s.site } };
+  return { ...d, ...s, planId: s.planId || d.planId, counts: s.counts || {}, groupPricing: s.groupPricing || {}, programs: { ...d.programs, ...s.programs }, site: { ...d.site, ...s.site } };
 }
 
 /** Carry saved plants across data updates: follow renamed problems, drop hosts and problems that no longer exist. */
@@ -192,6 +197,8 @@ function renderLandscape() {
     <details class="section" ${sec("job", !state.siteLabel && !s.address)}><summary>Job <span class="hint">${esc([state.siteLabel, state.leadNumber && `#${state.leadNumber}`].filter(Boolean).join(" · ") || "client, lead #, address")}</span></summary>
     <label class="row"><span>Site inspection date</span><input type="date" id="inspectionDate" value="${esc(state.inspectionDate)}"></label>
     <label class="row"><span>SingleOps lead #</span><input type="text" id="leadNumber" inputmode="numeric" value="${esc(state.leadNumber)}" style="width:140px"></label>
+    <label class="row"><span>Arborist</span><input type="text" id="arborist" list="arboristNames" placeholder="Sales Rep in SingleOps" value="${esc(state.arborist || "")}" style="width:180px"></label>
+    <datalist id="arboristNames">${ARBORISTS.map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
     <div class="row"><input type="text" id="siteLabel" placeholder="Prospect / client name" value="${esc(state.siteLabel)}" style="flex:1"></div>
     <div class="row"><input type="text" id="address" autocomplete="street-address" placeholder="Work address: street, city, state ZIP" value="${esc(s.address)}" style="flex:1"></div>
     </details>
@@ -249,6 +256,7 @@ function renderLandscape() {
   $view.querySelector("#programNotes").oninput = (e) => { state.programs.notes = e.target.value; save(); };
   $view.querySelector("#inspectionDate").onchange = (e) => { state.inspectionDate = e.target.value; save(); };
   $view.querySelector("#leadNumber").oninput = (e) => { state.leadNumber = e.target.value.trim(); save(); };
+  $view.querySelector("#arborist").oninput = (e) => { state.arborist = e.target.value.trim(); save(); };
   $view.querySelector("#build").onclick = () => { location.hash = "#result"; };
   $view.querySelector("#clear").onclick = startNewPlan;
 }
@@ -268,8 +276,11 @@ function soilCareHtml() {
   const samplesHtml = (p) => `<label class="row"><span class="small">Number of samples</span>
       <input type="number" min="1" step="1" inputmode="numeric" data-program-qty="${p.quantityKey}" value="${esc(programQuantity(pr, p))}"></label>
     <label class="row"><span class="small" style="flex:none">Sample areas</span><input type="text" data-program-areas="${p.areasKey}" placeholder="e.g. front beds, oak root zone" value="${esc(pr[p.areasKey])}" style="flex:1"></label>`;
+  // D117(4): an IPC inspection job keeps its visits; Standard Soil Care is added onto two of the PHCI visits.
+  const ipcHtml = `<label class="row"><span class="small">IPC inspection job: Soil Care goes on the PHCI visits (no added visits)</span>
+      <input type="checkbox" data-program="ipc" ${pr.ipc ? "checked" : ""}></label>`;
   return SITE_PROGRAMS.map((p) => `<label class="row"><span>${esc(p.label)}</span><input type="checkbox" data-program="${p.key}" ${pr[p.key] ? "checked" : ""}></label>
-    ${pr[p.key] ? `<div class="sub">${p.scoped ? scopeHtml(p) : ""}${p.quantityKey ? samplesHtml(p) : ""}</div>` : ""}`).join("");
+    ${pr[p.key] ? `<div class="sub">${p.scoped ? scopeHtml(p) : ""}${p.quantityKey ? samplesHtml(p) : ""}${p.key === "inspection" ? ipcHtml : ""}</div>` : ""}`).join("");
 }
 
 function renderAddPlant() {
@@ -318,6 +329,7 @@ function renderPlant(id) {
 
   $view.innerHTML = `
     <div class="row"><input type="text" id="label" placeholder="Location, e.g. front yard by driveway" value="${esc(p.label)}" style="flex:1"></div>
+    ${speciesPickHtml(p)}
     <div class="capture">
       <label class="secondary" id="photoBtn">📷 Take or upload photo<input type="file" id="photo" accept="image/*" multiple hidden></label>
       <button class="secondary" id="locate">📍 ${p.gps ? "Re-record GPS" : "Record GPS location"}</button>
@@ -427,6 +439,7 @@ function renderPlant(id) {
   $view.querySelector("#dbh").oninput = (e) => { p.dbh = e.target.value; save(); };
   $view.querySelector("#crownLoss").oninput = (e) => { p.crownLoss = e.target.value; save(); };
   $view.querySelector("#plantNotes").oninput = (e) => { p.notes = e.target.value; save(); };
+  $view.querySelector("#soSpecies")?.addEventListener("change", (e) => { if (e.target.value) p.soSpeciesId = e.target.value; else delete p.soSpeciesId; save(); });
   const redrawPlant = () => { const y = window.scrollY; renderPlant(id); window.scrollTo(0, y); };
   $view.querySelectorAll("[data-del-custom]").forEach((b) => b.onclick = () => {
     const i = Number(b.dataset.delCustom);
@@ -600,9 +613,12 @@ function renderResult() {
         <div class="small">${c.items.map((i) => `${esc(i.plant)}: ${esc(i.option.treatment.title)} <span class="muted">(${esc(i.problem)})</span>`).join("<br>")}</div></div>`).join("")}
     </details>` : ""}
 
+    ${pricingHtml(entries, selected)}
+
     <button class="primary" id="pdf">Export PDF report</button>
     <button class="secondary" id="zip">Export folder (.zip): report + photos</button>
     <button class="secondary" id="share">Share / copy plan text</button>
+    <button class="secondary" id="soEntry">SingleOps entry sheet (office only)</button>
     ${products.length ? `<button class="secondary" id="editProducts" aria-expanded="${productsPanelOpen}">Edit available products</button>
       ${productsPanelOpen ? productsPanelHtml() : ""}` : ""}
     <details class="notes" ${sec("disc")}><summary>Disclaimer</summary><div class="small muted">${esc(kb.meta.disclaimer)}</div></details>`;
@@ -667,7 +683,84 @@ function renderResult() {
   });
   $view.querySelector("#pdf").onclick = (ev) => exportReport(ev.currentTarget, entries, selected);
   $view.querySelector("#zip").onclick = (ev) => exportReport(ev.currentTarget, entries, selected, { zip: true });
+  const gp = (k) => (state.groupPricing[k] = state.groupPricing[k] || {});
+  $view.querySelectorAll("[data-gprice],[data-gdisc]").forEach((i) => i.oninput = () => {
+    const k = i.dataset.gprice || i.dataset.gdisc, f = i.dataset.gprice ? "price" : "discount", v = i.value.trim();
+    if (v === "" || !isFinite(Number(v))) delete gp(k)[f]; else gp(k)[f] = Number(v);
+    save();
+  });
+  $view.querySelectorAll("[data-grole]").forEach((sel) => sel.onchange = () => {
+    gp(sel.dataset.grole).role = sel.value;
+    save();
+    const y = window.scrollY;
+    renderResult();
+    window.scrollTo(0, y);
+  });
+  $view.querySelector("#soEntry").onclick = (ev) => exportSoEntry(ev.currentTarget, entries, selected);
   $view.querySelector("#share").onclick = () => sharePlan(exportText(kb, state.site, entries, selected, state.siteLabel, state.counts, { inspectionDate: state.inspectionDate, leadNumber: state.leadNumber, programNotes: state.programs.notes }));
+}
+
+/**
+ * SingleOps pricing (D129): one row per treatment group - its role (priced core / INCLUDED $0 / OPTIONAL ADD-ON), its
+ * TOTAL price for all its visits (split evenly in SingleOps), and for an add-on the CPP client discount, 0-50%.
+ */
+function pricingHtml(entries, selected) {
+  const pg = planGroups(kb, state, entries, selected, state.counts);
+  if (!pg.groups.length) return "";
+  const ROLES = [["core", "Priced"], ["included", "Included ($0)"], ["addon", "Optional add-on"]];
+  const row = (g) => {
+    const role = roleOf(state, g), pr = state.groupPricing[g.key] || {};
+    const months = [...g.months].sort((a, b) => a - b).map((m) => monthName(m).slice(0, 3)).join(", ");
+    return `<div class="visit small" style="padding:6px 0;border-bottom:1px solid #eee">
+      <b>${esc(g.label)}</b> <span class="muted">· ${plural(g.visits.length, "visit")}${months ? ` (${esc(months)})` : ""}</span>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <select data-grole="${esc(g.key)}" aria-label="Role">${ROLES.map(([k, l]) => `<option value="${k}" ${k === role ? "selected" : ""}>${l}</option>`).join("")}</select>
+        ${role === "included" ? `<span class="muted">$0 - included in the program</span>`
+          : `<label class="row"><span>${role === "addon" ? "Retail" : "Total"} $</span><input type="number" inputmode="decimal" min="0" step="0.01" data-gprice="${esc(g.key)}"
+             value="${pr.price ?? ""}" placeholder="arborist to price" style="width:110px"></label>`}
+        ${role === "addon" ? `<label class="row"><span>Discount %</span><input type="number" inputmode="decimal" min="0" max="50" step="1" data-gdisc="${esc(g.key)}"
+             value="${pr.discount ?? ""}" placeholder="0-50" style="width:70px"></label>` : ""}
+      </div></div>`;
+  };
+  return `<details class="section" id="pricing" ${sec("pricing", true)}><summary>SingleOps pricing <span class="hint">one price per treatment, for all its visits</span></summary>
+    ${pg.isCpp ? `<div class="small muted">Canopy Protection Program: inspections and soil care are the priced program. Other treatments are included at $0 unless you make them an optional add-on (up to 50% off retail for program clients).</div>` : ""}
+    ${pg.groups.map(row).join("")}
+    <div class="small muted">Goes on the SingleOps entry sheet only - never on the client report. The total is split evenly over the treatment's visits.</div>
+  </details>`;
+}
+
+/** Optional exact SingleOps species for a genus-level host (D129(4)); blank = the mapped default. */
+function speciesPickHtml(p) {
+  const h = globalThis.SOEntry?.MAP?.species_by_host?.[p.hostId];
+  if (!h || !h.alts?.length) return "";
+  return `<label class="row small"><span>SingleOps species</span><select id="soSpecies" style="flex:1">
+    <option value="">${esc(h.name)} (default)</option>
+    ${h.alts.map((a) => `<option value="${esc(a.id)}" ${String(p.soSpeciesId) === a.id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+  </select></label>`;
+}
+
+/** The arborist list the GTW Job Builder uses, so both apps print the same Sales Rep names. */
+/** Printed on the SingleOps entry sheet; keep equal to sw.js VERSION. */
+const BUILD = "phc-planner-v29";
+const ARBORISTS = ["Ian Bailey", "Ziggy Zartman", "Andy Ross", "Jason Stoner", "Riley Kemp", "Chris Hamley", "Corey Dalrymple"];
+
+const soEntryPdf = async (entries, selected) => {
+  const { jsPDF } = await pdfLibrary();
+  const entry = buildEntry(kb, state, entries, selected, state.counts, stockedProducts, BUILD);
+  return globalThis.SOEntry.renderPdf(jsPDF, entry);
+};
+/** The SingleOps entry sheet (office only): the job as SingleOps lines, plus the machine block Claude reads. */
+async function exportSoEntry(button, entries, selected) {
+  const label = button.textContent;
+  button.disabled = true; button.textContent = "Building entry sheet…";
+  try {
+    const { doc, filename } = await soEntryPdf(entries, selected);
+    await deliverFile(doc.output("blob"), filename, "application/pdf");
+  } catch (e) {
+    toast(`Entry sheet failed: ${e.message}`);
+  } finally {
+    button.disabled = false; button.textContent = label;
+  }
 }
 
 // The PDF library (~450 KB) loads on first export, not at startup; the service worker keeps it for offline use.
@@ -722,6 +815,8 @@ async function exportReport(button, entries, selected, { zip = false } = {}) {
       { name: layout.geojsonPath, data: text(data.coordinates.geojson) },
       { name: layout.csvPath, data: text(data.coordinates.csv) },
     ];
+    const so = await soEntryPdf(entries, selected);
+    files.push({ name: `${layout.pdfPath.split("/")[0]}/${so.filename}`, data: new Uint8Array(so.doc.output("arraybuffer")) });
     for (const ph of layout.photos) {
       const blob = await getPhoto(ph.id).catch(() => null);
       if (blob) files.push({ name: ph.path, data: new Uint8Array(await blob.arrayBuffer()) });
