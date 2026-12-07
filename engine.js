@@ -228,6 +228,17 @@ export const SOIL_SCOPES = [
 export const DEFAULT_SCOPE = "both";
 export const SITE_PROGRAMS = [
   {
+    // RTEC's Canopy Protection Program core: the monitored inspection visits (SingleOps PHCI; D86/D117: 5+ PHCI,
+    // or PHCI with 2 soil care visits, makes a CPP). PHCI visits never share a visit with soil care (D117).
+    key: "inspection", label: "Canopy Protection inspections (PHCI)", name: "Plant Health Care inspections", scoped: true,
+    treatment: {
+      id: "phci-inspection", title: "Plant health care inspection, monitoring and treatment", applicationType: "diagnostic",
+      months: [4, 5, 6, 7, 8, 9, 10], default: true, preferred: true, anyProduct: true,
+      schedule: { visitsMin: 1, visitsMax: 7, visitsDefault: 5, repeat: "Annually", window: "Apr–Oct, about monthly", interval: "4 wk" },
+      notes: ["Inspection and monitoring visit; treats what it finds within the program"],
+    },
+  },
+  {
     key: "soilCare", label: "Standard Soil Care Program", name: "Standard Soil Care Program", scoped: true,
     treatment: {
       id: "standard-soil-care", title: "Liquid fertilizer / bio-stimulant humates (soil drench)", applicationType: "soilDrench",
@@ -309,7 +320,9 @@ export function siteProgramEntry(kb, choices = {}, plants = []) {
         crownStop: false,
         options: [p.oneOff
           ? { treatment: { ...p.treatment, quantity: programQuantity(choices, p), ...(areas && { areas }) }, type: { ...kb.typeById[p.treatment.applicationType], name: p.typeName }, mitigation: "diagnostic", chemical: false, preferred: false, notAdvised: false, flags: [] }
-          : { treatment: p.treatment, type: kb.typeById[p.treatment.applicationType], mitigation: "chemical", chemical: true, preferred: true, notAdvised: false, flags: [] }],
+          : { treatment: p.treatment, type: kb.typeById[p.treatment.applicationType], mitigation: "chemical", chemical: true, preferred: true, notAdvised: false, flags: [],
+              // D117(4): on an IPC inspection job the soil care rides on two of the PHCI visits instead of its own visits.
+              ...(p.key === "soilCare" && choices.ipc && choices.inspection && { ride: "phci" }) }],
       };
     }),
   };
@@ -345,7 +358,7 @@ export function landscapeCalendar(entries, selected) {
 /** Applications chosen for a program: the user's pick within the reference range, else the minimum. */
 export function chosenCount(schedule, pick) {
   const n = Number(pick);
-  return Number.isInteger(n) && n >= schedule.visitsMin && n <= schedule.visitsMax ? n : Math.max(1, schedule.visitsMin);
+  return Number.isInteger(n) && n >= schedule.visitsMin && n <= schedule.visitsMax ? n : Math.max(1, schedule.visitsDefault ?? schedule.visitsMin);
 }
 
 /** Applications per year across the selected chemical programs (range; programs scheduled separately). */
@@ -413,19 +426,28 @@ function programTimeline(option, count) {
 }
 
 /**
+ * Visit lanes (D117, Ian 2026-11-20): PHCI inspection visits are always kept separate from soil care visits
+ * (bio-stim, soil correction, resilience drench). Other treatments may join either kind of visit.
+ */
+const LANE = { "phci-inspection": "phci", "standard-soil-care": "soil", "prescriptive-soil-correction": "soil", "resilience-support": "soil" };
+const laneOf = (option) => LANE[option.treatment.id] || null;
+const visitLane = (items) => items.map((it) => laneOf(it.option)).find(Boolean) || null;
+
+/**
  * Fewest site visits that cover every checked chemical program's minimum applications.
  * Greedy by deadline: each visit falls at the latest slot the most urgent pending application allows,
  * and every other application that is open then (window, spacing) is done on the same visit.
- * Returns { visits: [{ slot, from, to, items: [{ plant, problem, option, n, of }] }], applications, compressed }.
+ * Returns { visits: [{ slot, from, to, items: [{ plant, uid, problem, option, n, of }] }], applications, compressed }.
  */
 export function visitPlan(entries, selected, counts = {}) {
-  const programs = [];
+  const programs = [], rides = [], rideMissing = [];
   for (const e of entries) for (const p of e.problems) for (const o of p.options) {
     const s = o.treatment.schedule;
     if (!o.chemical || o.notAdvised || !s || !selected.has(selKey(e.plant.uid, o.treatment.id))) continue;
     const of = chosenCount(s, counts[selKey(e.plant.uid, o.treatment.id)]);
     const tl = programTimeline(o, of);
-    programs.push({ plant: plantName(e), problem: p.condition.name, option: o, of, done: 0, earliest: tl.first, ...tl });
+    if (o.ride) { rides.push({ plant: plantName(e), uid: e.plant.uid, problem: p.condition.name, option: o, of }); continue; }
+    programs.push({ plant: plantName(e), uid: e.plant.uid, problem: p.condition.name, option: o, of, done: 0, earliest: tl.first, ...tl });
   }
   const visits = [];
   const compressed = new Set();
@@ -442,11 +464,17 @@ export function visitPlan(entries, selected, counts = {}) {
     };
     const slot = Math.min(...pending.map(deadline));
     const items = [];
-    for (const g of pending) {
+    // The most urgent program anchors the visit (and its lane); a program from the other lane waits for its own visit.
+    const anchor = pending.find((g) => deadline(g) === slot);
+    let lane = laneOf(anchor.option);
+    for (const g of [anchor, ...pending.filter((x) => x !== anchor)]) {
       const due = deadline(g);
       if (!(due === slot || (g.earliest <= slot && g.allowed.has(slot)))) continue;
+      const gl = laneOf(g.option);
+      if (gl && lane && gl !== lane) continue;
+      if (gl) lane = gl;
       if (g.latest[g.done] == null || g.latest[g.done] < g.earliest) compressed.add(g);
-      items.push({ plant: g.plant, problem: g.problem, option: g.option, n: g.done + 1, of: g.of,
+      items.push({ plant: g.plant, uid: g.uid, problem: g.problem, option: g.option, n: g.done + 1, of: g.of,
         lo: Math.min(g.earliest, slot), hi: Math.max(due, slot), allowed: g.allowed });
       g.done++;
       applications++;
@@ -458,13 +486,27 @@ export function visitPlan(entries, selected, counts = {}) {
     visits.push({ slot, items });
   }
   visits.sort((a, b) => a.slot - b.slot);
+  // D117(4)/D86(10) IPC inspection job: soil care is an added group on the first PHCI visit in Apr-May (spring)
+  // and the first in Sep-Oct (fall); no visit is added. With no PHCI visit in a window it gets its own visit, flagged.
+  const RIDE_WINDOWS = [[6, 9, "Apr–May"], [16, 19, "Sep–Oct"]];
+  for (const r of rides) {
+    for (let i = 0; i < Math.min(r.of, RIDE_WINDOWS.length); i++) {
+      const [lo, hi, label] = RIDE_WINDOWS[i];
+      const item = { plant: r.plant, uid: r.uid, problem: r.problem, option: r.option, n: i + 1, of: r.of, lo: 0, hi: SLOTS - 1, allowed: new Set() };
+      const host = visits.find((v) => v.slot >= lo && v.slot <= hi && v.items.some((it) => it.option.treatment.id === "phci-inspection"));
+      if (host) host.items.push(item);
+      else { rideMissing.push(label); visits.push({ slot: lo, items: [{ ...item, lo, hi }] }); }
+      applications++;
+    }
+  }
+  visits.sort((a, b) => a.slot - b.slot);
   balanceVisits(visits);
   // One-off items: a visit each with no window. ASAP ones (soil sampling) come first, before program visits
   // begin, so they take the first visit numbers; the rest follow, booked at the arborist's discretion.
   const asap = [], anytime = [];
   for (const e of entries) for (const p of e.problems) for (const o of p.options) {
     if (o.treatment.oneOff && !o.notAdvised && selected.has(selKey(e.plant.uid, o.treatment.id))) {
-      (o.treatment.asap ? asap : anytime).push({ plant: plantName(e), problem: p.condition.name, option: o });
+      (o.treatment.asap ? asap : anytime).push({ plant: plantName(e), uid: e.plant.uid, problem: p.condition.name, option: o });
     }
   }
   if (asap.length) for (const v of visits) for (const it of v.items) it.alsoFits = it.alsoFits.map((n) => n + asap.length);
@@ -473,6 +515,7 @@ export function visitPlan(entries, selected, counts = {}) {
     visits,
     anytime,
     applications,
+    rideMissing,
     compressed: [...compressed].map((g) => ({ plant: g.plant, problem: g.problem, option: g.option })),
   };
 }
@@ -505,6 +548,10 @@ function balanceVisits(visits) {
   for (const m of movable) for (const v of m.fits) v.items = v.items.filter((x) => x !== m.it);
   movable.sort((a, b) => a.fits.length - b.fits.length);
   for (const m of movable) {
+    // D117: never onto a visit of the other lane (an emptied visit takes any lane).
+    const ml = laneOf(m.it.option);
+    const ok = m.fits.filter((w) => { const wl = visitLane(w.items); return !ml || !wl || wl === ml; });
+    if (ok.length) m.fits = ok;
     const fewest = Math.min(...m.fits.map((w) => w.items.length));
     const ties = m.fits.filter((w) => w.items.length === fewest);
     const pick = ties[coin(`${m.it.plant}|${m.it.option.treatment.id}`) % ties.length];
